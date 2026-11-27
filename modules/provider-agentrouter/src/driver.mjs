@@ -16,12 +16,7 @@ import {
 
 const PROVIDER_ID = "agentrouter";
 
-/** The three models the service advertises; the live list wins when reachable. */
-/**
- * These are GPT-6-class reasoning models, so the panel offers the standard
- * three levels. The transport maps DSH's extra levels (xhigh/max) down to high
- * and drops the parameter entirely if a model happens to refuse it.
- */
+/** The three reasoning levels exposed by the AgentRouter transport. */
 const AGENTROUTER_REASONING = Object.freeze({
   efforts: [
     { id: "low", name: "Low" },
@@ -31,10 +26,26 @@ const AGENTROUTER_REASONING = Object.freeze({
   defaultEffort: "medium",
 });
 
+/**
+ * The current model list omits reasoning support. Recognize reasoning families
+ * so a change like gpt-6.1-sol to gpt-6.2-sol does not hide the tier picker.
+ * Requests using low/medium/high were accepted for both GPT-6.2 models.
+ */
+const AGENTROUTER_REASONING_FAMILY = /^(?:gpt-[5-9](?:[.-]|$)|o[1-9](?:[.-]|$))/iu;
+
+function agentRouterReasoningFor(id, known) {
+  if (known?.reasoning) return known.reasoning;
+  return AGENTROUTER_REASONING_FAMILY.test(id) ? AGENTROUTER_REASONING : null;
+}
+
+// The live list omits context limits. AgentRouter accepted 400,011 input
+// tokens on Sol and 401,011 on Astra (2026-11-27). Use a budget within both
+// measurements, not an estimate of the maximum upstream context window.
+const GPT_6_2_CONTEXT_FALLBACK = 400_000;
+
 export const BUILTIN_AGENTROUTER_MODELS = Object.freeze([
-  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", contextWindow: 1_000_000, maxTokens: 128_000, inputModalities: ["text"], reasoning: AGENTROUTER_REASONING },
-  { id: "gpt-6-astra", name: "GPT-6 Astra", contextWindow: 400_000, maxTokens: 128_000, inputModalities: ["text"], reasoning: AGENTROUTER_REASONING },
-  { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextWindow: 272_000, maxTokens: 128_000, inputModalities: ["text"], reasoning: AGENTROUTER_REASONING },
+  { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", contextWindow: GPT_6_2_CONTEXT_FALLBACK, maxTokens: 32_768, inputModalities: ["text"], reasoning: AGENTROUTER_REASONING },
+  { id: "gpt-6.2-astra", name: "GPT-6.2 Astra", contextWindow: GPT_6_2_CONTEXT_FALLBACK, maxTokens: 32_768, inputModalities: ["text"], reasoning: AGENTROUTER_REASONING },
 ]);
 
 function fingerprintApiKey(apiKey) {
@@ -57,13 +68,14 @@ export function parseAgentRouterCatalog(data) {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const known = builtinById.get(id) ?? null;
+    const reasoning = agentRouterReasoningFor(id, known);
     models.push({
       id,
       name: typeof item?.name === "string" && item.name.length > 0 ? item.name : id,
-      contextWindow: known?.contextWindow ?? resolveContextWindowFromModel(item, 128_000),
-      maxTokens: known?.maxTokens ?? resolveMaxTokensFromModel(item, 32_768),
+      contextWindow: resolveContextWindowFromModel(item, known?.contextWindow ?? 128_000),
+      maxTokens: resolveMaxTokensFromModel(item, known?.maxTokens ?? 32_768),
       inputModalities: ["text"],
-      ...(known?.reasoning ? { reasoning: known.reasoning } : {}),
+      ...(reasoning ? { reasoning } : {}),
     });
   }
   return models.length > 0 ? { models, source: "agentrouter_live_catalog" } : null;
