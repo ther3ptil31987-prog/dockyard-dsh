@@ -134,7 +134,32 @@ export async function buildAgentRouterRequest(request = {}, context = {}) {
   return body;
 }
 
-async function* streamAgentRouterResponse(response) {
+/**
+ * Pass the chat/completions stream through, but fall back to the Responses API
+ * when the reply carried no choices at all. Some models answer
+ * `data: [DONE]` and nothing else with a 200 status, which is not an error the
+ * caller can act on; a choice with empty content is a real (if empty) answer
+ * and must not trigger the retry.
+ */
+async function* preferResponsesWhenEmpty(stream, retryOnResponses, meta = {}) {
+  const buffered = [];
+  let flushed = false;
+  for await (const chunk of stream) {
+    if (flushed) {
+      yield chunk;
+      continue;
+    }
+    buffered.push(chunk);
+    if (meta.sawChoice) {
+      flushed = true;
+      for (const pending of buffered) yield pending;
+    }
+  }
+  if (flushed) return;
+  yield* await retryOnResponses();
+}
+
+async function* streamAgentRouterResponse(response, meta = {}) {
   let text = "";
   let textIndex = 0;
   let textOpen = true;
@@ -162,6 +187,7 @@ async function* streamAgentRouterResponse(response) {
     usage = normalizeUsage(payload.usage) ?? usage;
     const choice = payload.choices?.[0];
     if (!choice) continue;
+    meta.sawChoice = true;
     stop = choice.finish_reason ?? stop;
     if (typeof choice.finish_reason === "string" && choice.finish_reason.trim()) terminated = true;
     const delta = choice.delta ?? {};
@@ -487,7 +513,25 @@ export function createAgentRouterNativeExecutor({
     }
 
     const chatResponse = await send(safeEndpoint, await buildAgentRouterRequest(request, context), token, context.signal);
-    if (chatResponse.ok) return streamAgentRouterResponse(chatResponse);
+    if (chatResponse.ok) {
+      // Some models answer chat/completions with 200 and an empty stream
+      // (`data: [DONE]` only) instead of an error naming the API they want, so
+      // a successful status is not proof the model can serve this request.
+      // Retry on the Responses API when nothing content-bearing arrives.
+      const retryOnResponses = async () => {
+        responsesOnly.add(modelKey);
+        const response = await send(safeResponses, await buildAgentRouterResponsesRequest(request, context), token, context.signal);
+        if (!response.ok) {
+          const detail = await response.text().catch(() => "");
+          throw nativeProviderError(PROVIDER_ID, `AgentRouter 拒绝了请求（${response.status}）：${detail.slice(0, 200)}`, {
+            status: response.status,
+          });
+        }
+        return streamAgentRouterResponses(response);
+      };
+      const meta = {};
+      return preferResponsesWhenEmpty(streamAgentRouterResponse(chatResponse, meta), retryOnResponses, meta);
+    }
 
     // GPT-6-class models refuse chat-completions outright and name the API they
     // want; follow that instead of surfacing a dead end to the user.
