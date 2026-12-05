@@ -224,6 +224,35 @@ test("a model that refuses chat-completions is retried on the Responses API", as
   assert.deepEqual(events.at(-1), { type: "finish", reason: { kind: "stop" } });
 });
 
+test("a model that answers chat-completions with an empty stream falls back to Responses", async () => {
+  // deepseek-v4.1-flash answers chat/completions with 200 and `data: [DONE]`
+  // only. That is not an error, so the refusal-based retry above never fires and
+  // the turn used to end with an empty answer.
+  const calls = [];
+  const executor = createAgentRouterNativeExecutor({
+    env: {},
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      if (String(url).endsWith("/v1/chat/completions")) {
+        return new Response(sseBody(["data: [DONE]\n\n"]), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(sseBody([
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "1+1等于2。" })}\n\n`,
+        `data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`,
+      ]), { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  const events = await collect(await executor({
+    request: { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "1+1?" }] },
+    credential: { apiKey: "sk-test" },
+  }));
+
+  assert.equal(calls.filter((url) => url.endsWith("/v1/chat/completions")).length, 1);
+  assert.equal(calls.filter((url) => url.endsWith("/v1/responses")).length, 1);
+  assert.equal(events.filter((event) => event.type === "text-delta").map((event) => event.text).join(""), "1+1等于2。");
+});
+
 test("Responses tool calls become DSH tool-call blocks", async () => {
   const executor = createAgentRouterNativeExecutor({
     env: {},

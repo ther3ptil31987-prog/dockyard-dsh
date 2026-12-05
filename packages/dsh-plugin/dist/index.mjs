@@ -20849,7 +20849,24 @@ async function buildAgentRouterRequest(request = {}, context = {}) {
   if (tools) body.tools = tools;
   return body;
 }
-async function* streamAgentRouterResponse(response) {
+async function* preferResponsesWhenEmpty(stream, retryOnResponses, meta = {}) {
+  const buffered = [];
+  let flushed = false;
+  for await (const chunk of stream) {
+    if (flushed) {
+      yield chunk;
+      continue;
+    }
+    buffered.push(chunk);
+    if (meta.sawChoice) {
+      flushed = true;
+      for (const pending of buffered) yield pending;
+    }
+  }
+  if (flushed) return;
+  yield* await retryOnResponses();
+}
+async function* streamAgentRouterResponse(response, meta = {}) {
   let text3 = "";
   let textIndex = 0;
   let textOpen = true;
@@ -20876,6 +20893,7 @@ async function* streamAgentRouterResponse(response) {
     usage = normalizeUsage(payload.usage) ?? usage;
     const choice = payload.choices?.[0];
     if (!choice) continue;
+    meta.sawChoice = true;
     stop = choice.finish_reason ?? stop;
     if (typeof choice.finish_reason === "string" && choice.finish_reason.trim()) terminated = true;
     const delta = choice.delta ?? {};
@@ -21170,7 +21188,21 @@ function createAgentRouterNativeExecutor({
       });
     }
     const chatResponse = await send(safeEndpoint, await buildAgentRouterRequest(request, context), token, context.signal);
-    if (chatResponse.ok) return streamAgentRouterResponse(chatResponse);
+    if (chatResponse.ok) {
+      const retryOnResponses = async () => {
+        responsesOnly.add(modelKey);
+        const response = await send(safeResponses, await buildAgentRouterResponsesRequest(request, context), token, context.signal);
+        if (!response.ok) {
+          const detail2 = await response.text().catch(() => "");
+          throw nativeProviderError(PROVIDER_ID19, `AgentRouter \u62D2\u7EDD\u4E86\u8BF7\u6C42\uFF08${response.status}\uFF09\uFF1A${detail2.slice(0, 200)}`, {
+            status: response.status
+          });
+        }
+        return streamAgentRouterResponses(response);
+      };
+      const meta = {};
+      return preferResponsesWhenEmpty(streamAgentRouterResponse(chatResponse, meta), retryOnResponses, meta);
+    }
     const detail = await chatResponse.text().catch(() => "");
     if (/\/v1\/responses/u.test(detail) || /does not support/iu.test(detail)) {
       responsesOnly.add(modelKey);
@@ -21206,7 +21238,7 @@ var AGENTROUTER_REASONING = Object.freeze({
   ],
   defaultEffort: "medium"
 });
-var AGENTROUTER_REASONING_FAMILY = /^(?:gpt-[5-9](?:[.-]|$)|o[1-9](?:[.-]|$))/iu;
+var AGENTROUTER_REASONING_FAMILY = /^(?:gpt-[5-9](?:[.-]|$)|o[1-9](?:[.-]|$)|deepseek-)/iu;
 function agentRouterReasoningFor(id, known) {
   if (known?.reasoning) return known.reasoning;
   return AGENTROUTER_REASONING_FAMILY.test(id) ? AGENTROUTER_REASONING : null;

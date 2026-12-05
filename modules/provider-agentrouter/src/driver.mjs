@@ -29,9 +29,11 @@ const AGENTROUTER_REASONING = Object.freeze({
 /**
  * The current model list omits reasoning support. Recognize reasoning families
  * so a change like gpt-6.1-sol to gpt-6.2-sol does not hide the tier picker.
- * Requests using low/medium/high were accepted for both GPT-6.2 models.
+ * Verified against the live API: low/medium/high are accepted for the GPT-6.2
+ * models, and for `deepseek-v4.1-flash` the effort changes the reasoning budget
+ * (a hard proof used 667 reasoning tokens at low and 806 at high).
  */
-const AGENTROUTER_REASONING_FAMILY = /^(?:gpt-[5-9](?:[.-]|$)|o[1-9](?:[.-]|$))/iu;
+const AGENTROUTER_REASONING_FAMILY = /^(?:gpt-[5-9](?:[.-]|$)|o[1-9](?:[.-]|$)|deepseek-)/iu;
 
 function agentRouterReasoningFor(id, known) {
   if (known?.reasoning) return known.reasoning;
